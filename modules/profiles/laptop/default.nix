@@ -89,9 +89,7 @@ in
     # graphical runlevel
     finit.runlevel = 3;
 
-    finit.cgroups.system.settings = {
-      "cpu.weight" = 100;
-    };
+    finit.cgroups.system."cpu.weight" = 100;
 
     finit.tmpfiles.clean.enable = true;
 
