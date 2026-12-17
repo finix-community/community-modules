@@ -57,7 +57,7 @@ in
 
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ cfg.package ];
-    services.udev.packages = [ cfg.package ];
+    providers.devices.udev.packages = [ cfg.package ];
 
     boot.kernelModules = [
       "i2c-dev"

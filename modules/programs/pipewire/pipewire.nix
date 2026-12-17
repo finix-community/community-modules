@@ -324,8 +324,8 @@ in
     ]
     ++ optional cfg.jack.enable jack-libs;
 
-    services.udev.packages = mkIf config.services.udev.enable [ cfg.package ];
-    services.mdevd.hotplugRules = mkIf (config.services.mdevd.enable && cfg.alsa.enable) (
+    providers.devices.udev.packages = mkIf (config.providers.devices.family == "udev") [ cfg.package ];
+    providers.devices.mdev.rules = mkIf (config.providers.devices.family == "mdev" && cfg.alsa.enable) (
       lib.mkAfter ''
         # alsa sound devices and audio stuff
         pcm.*       root:audio 0660 =snd/
