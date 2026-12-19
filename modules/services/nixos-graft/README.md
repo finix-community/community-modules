@@ -24,10 +24,11 @@ configured. What it adds is translated:
 | `systemd.timers` (and `startAt`) | `providers.scheduler.tasks` |
 | `systemd.tmpfiles.rules`, `.settings`, `StateDirectory=` and friends | `finit.tmpfiles.rules` |
 | `users.users`, `users.groups`, `DynamicUser=` | `users.users`, `users.groups` |
-| `environment.etc` | `environment.etc` |
+| `environment.etc`, except `pam.d/` | `environment.etc` |
 | `environment.systemPackages` | `environment.systemPackages` |
 | `networking.firewall` ports | `providers.firewall` |
-| `services.dbus.packages` | `services.dbus.packages` |
+| `services.dbus.packages`, except NixOS's system profile | `services.dbus.packages` |
+| `security.wrappers` | `security.wrappers` |
 
 ## How services translate
 
@@ -83,4 +84,10 @@ configured. What it adds is translated:
   configuration changes them.
 - `ExecStartPost` on a service, socket units and `LoadCredential` are not supported.
 - `restartIfChanged = false` is not translated.
+- PAM and polkit belong to finix. NixOS PAM services are left out and named in a warning;
+  define them in `security.pam.services`. A configuration that enables polkit gets a warning
+  to enable finix's `services.polkit`, and its `security.polkit.extraConfig` is left out.
+- `systemd.user.services` are not translated: finit has no user session to run them in.
+- A unit defined only by a unit file in `systemd.packages`, with neither `ExecStart` nor
+  `Type` set in Nix, is left out: the unit file is not read.
 - Timers translate only for the intervals `providers.scheduler` has (`daily`, `hourly`, ...).

@@ -32,7 +32,11 @@ let
 
   nixosEval = evalNixos [ cfg.config ];
   nixos = nixosEval.config;
-  baseline = (evalNixos [ ]).config;
+  # Polkit is finix's to run. When the configuration enables it, so does the baseline, and
+  # NixOS's polkit daemon, rules, PAM service and user drop out of what is translated.
+  wantsPolkit = nixos.security.polkit.enable;
+  baseline = (evalNixos (lib.optional wantsPolkit { security.polkit.enable = true; })).config;
+  finixPolkit = (config.services.polkit or { }).enable or false;
 
   # services the configuration enables that finix has a module of its own for
   nativelyAvailable = lib.filter (
@@ -545,10 +549,27 @@ let
   # NixOS's default path ends in systemd, whose tools have nothing to talk to here
   pathOf = service: lib.remove nixos.systemd.package service.path;
 
+  # A unit with neither ExecStart= nor Type= only adds to the unit file a package ships in
+  # systemd.packages. That file is not read, so nothing here says what the unit runs.
+  fromUnitFile = service: getList service "ExecStart" == [ ] && get service "Type" null == null;
+
   # Template units (`foo@.service`) are instantiated by something else in NixOS, and have no
   # instance here.
-  candidates = lib.filterAttrs (name: service: service.enable && !(lib.hasInfix "@" name)) (
+  defined = lib.filterAttrs (name: service: service.enable && !(lib.hasInfix "@" name)) (
     added nixos.systemd.services baseline.systemd.services
+  );
+
+  candidates = lib.filterAttrs (_: service: !(fromUnitFile service)) defined;
+  unitFileOnly = lib.attrNames (lib.filterAttrs (_: fromUnitFile) defined);
+
+  # ---- PAM ----
+
+  # PAM services are finix's to define; NixOS's files are not carried over
+  pamWanted = lib.attrNames (
+    lib.filterAttrs (
+      name: service:
+      service.enable or true && (baseline.security.pam.services.${name}.text or null) != service.text
+    ) nixos.security.pam.services
   );
 
   targets = lib.filterAttrs (_: target: target.enable) (
@@ -924,7 +945,28 @@ let
       name:
       "nixosGraft: services.${name} is enabled here, but finix has a services.${name} module of its own. Enabled in both places, their finit stanzas conflict; enable it in one place only."
     ) nativelyAvailable
+    ++ lib.optional (unitFileOnly != [ ]) ''
+      nixosGraft: defined by a unit file a package ships, which is not read, so left out: ${lib.concatStringsSep ", " unitFileOnly}. Write their finit.services yourself.
+    ''
+    ++ lib.optional (userServices != [ ]) ''
+      nixosGraft: user services are not translated, as finit has no user session to run them in: ${lib.concatStringsSep ", " userServices}. Start them from your session.
+    ''
+    ++ lib.optional (pamWanted != [ ]) ''
+      nixosGraft: PAM is managed by finix, so these NixOS PAM services are left out: ${lib.concatStringsSep ", " pamWanted}. Define what you need in security.pam.services.
+    ''
+    ++ lib.optional (wantsPolkit && !finixPolkit) ''
+      nixosGraft: the NixOS configuration enables polkit, which runs from finix's own module. Enable services.polkit.
+    ''
+    ++ lib.optional (nixos.security.polkit.extraConfig != baseline.security.polkit.extraConfig) ''
+      nixosGraft: polkit rules from security.polkit.extraConfig are left out. Add them to services.polkit.extraConfig.
+    ''
     ++ map (w: "nixosGraft: ${w}") (lib.subtractLists baseline.warnings nixos.warnings);
+
+  userServices = lib.attrNames (
+    lib.filterAttrs (_: service: service.enable) (
+      added nixos.systemd.user.services baseline.systemd.user.services
+    )
+  );
 
   failedAssertions = c: map (a: a.message) (lib.filter (a: !a.assertion) c.assertions);
 
@@ -994,8 +1036,9 @@ in
 
         It is evaluated as a NixOS system of its own, with every NixOS module available. What
         it adds to NixOS's defaults is translated: systemd services, users and groups, `/etc`
-        entries, tmpfiles rules, packages and D-Bus packages. Everything else, such as
-        firewall ports or kernel modules, is ignored. Sandboxing is dropped.
+        entries, tmpfiles rules, packages, D-Bus packages, wrappers and firewall ports. PAM and
+        polkit are left to finix. Everything else, such as kernel modules, is ignored.
+        Sandboxing is dropped.
       '';
     };
 
@@ -1067,19 +1110,43 @@ in
           lib.filterAttrs (name: s: !(nixos.users.groups ? ${groupOf name s})) dynamicUsers
         );
 
-      environment.etc = lib.mapAttrs (
-        _: entry:
-        {
-          inherit (entry) source target mode;
-        }
-        // lib.optionalAttrs (entry.mode != "symlink") {
-          inherit (entry) user group;
-        }
-      ) (lib.filterAttrs (_: e: e.enable) (added nixos.environment.etc baseline.environment.etc));
+      environment.etc =
+        lib.mapAttrs
+          (
+            _: entry:
+            {
+              inherit (entry) source target mode;
+            }
+            // lib.optionalAttrs (entry.mode != "symlink") {
+              inherit (entry) user group;
+            }
+          )
+          (
+            lib.filterAttrs (name: e: e.enable && !(lib.hasPrefix "pam.d/" name)) (
+              added nixos.environment.etc baseline.environment.etc
+            )
+          );
 
       environment.systemPackages = lib.subtractLists baseline.environment.systemPackages nixos.environment.systemPackages;
 
-      services.dbus.packages = lib.subtractLists baseline.services.dbus.packages nixos.services.dbus.packages;
+      # NixOS adds its whole system profile, systemd's D-Bus services included
+      services.dbus.packages = lib.remove nixos.system.path (
+        lib.subtractLists baseline.services.dbus.packages nixos.services.dbus.packages
+      );
+
+      security.wrappers = lib.mapAttrs (_: wrapper: {
+        inherit (wrapper)
+          enable
+          source
+          program
+          owner
+          group
+          permissions
+          capabilities
+          setuid
+          setgid
+          ;
+      }) (added nixos.security.wrappers baseline.security.wrappers);
 
       providers.firewall = addedPorts nixos.networking.firewall baseline.networking.firewall;
     })
