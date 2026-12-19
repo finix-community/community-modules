@@ -26,6 +26,7 @@ configured. What it adds is translated:
 | `users.users`, `users.groups`, `DynamicUser=` | `users.users`, `users.groups` |
 | `environment.etc` | `environment.etc` |
 | `environment.systemPackages` | `environment.systemPackages` |
+| `networking.firewall` ports | `providers.firewall` |
 | `services.dbus.packages` | `services.dbus.packages` |
 
 ## How services translate
@@ -44,11 +45,18 @@ configured. What it adds is translated:
 - `Type=notify` becomes `notify = "systemd"`, `Type=forking` becomes `type = "forking"` with
   its `PIDFile`.
 - `ExecReload` and `ExecStop` become `exec-reload` and `exec-stop`, with `$MAINPID` set by
-  finit. finit runs them as root. A service without `ExecReload` gets
-  `reload-signal = "none"`, so a change restarts it instead of sending `SIGHUP`.
-- `AmbientCapabilities` becomes `capabilities`, `LimitNOFILE` becomes `rlimit`,
-  `SupplementaryGroups` becomes `extra-groups`, `TimeoutStopSec` becomes `stop-timeout`,
-  `KillSignal` becomes `stop-signal`.
+  finit. finit runs them as root. A service without `ExecReload` gets `nohup`, so a change
+  restarts it instead of sending `SIGHUP`.
+- `AmbientCapabilities` becomes `capabilities`, `SupplementaryGroups` becomes
+  `extra-groups`, `TimeoutStopSec` becomes `stop-timeout` (at most 300 s), `KillSignal`
+  becomes `stop-signal`.
+- `Limit*` become `rlimit`, all but `LimitNICE` and `LimitRTTIME`.
+- `MemoryMax`, `MemoryHigh`, `MemoryLow`, `MemoryMin`, `MemorySwapMax`, `TasksMax`,
+  `CPUWeight`, `CPUQuota` and `IOWeight` set the matching files of the service's own cgroup
+  (`memory.max`, `pids.max`, `cpu.max`, ...). Percentages of memory or tasks don't translate.
+- `Restart=no` becomes `restart-max = 0`, `Restart=always` becomes `restart-max = -1`, and
+  `RestartSec` becomes `restart-sec`. Otherwise finit restarts a crashed service up to 10
+  times.
 - `path` becomes the stanza's `path`, without systemd. A timer's task has no environment of
   its own, so its script exports the service's environment and `PATH`.
 - Output goes to syslog (`log = { }`).
@@ -58,14 +66,21 @@ configured. What it adds is translated:
 - `StateDirectory=` and friends become tmpfiles rules, and their paths are set in
   `$STATE_DIRECTORY`, `$RUNTIME_DIRECTORY`, ... as systemd does.
 - `DynamicUser=` becomes a static system user named after the service.
-- Sandboxing, resource limits and restart policy are dropped silently. Any other setting it
-  does not know is named in a warning.
+- Every setting that is dropped is named in a warning, as is every value that can't be
+  expressed (an unparseable time span, `Type=dbus`, a `KillSignal` number). That includes
+  systemd's sandboxing, which finit has none of: a grafted service runs with less isolation
+  than on NixOS. Only settings without effect here (`Standard*`, `Syslog*`, `NotifyAccess`,
+  ...) are dropped quietly.
 
 ## Limits
 
+- Ports opened for one interface (`networking.firewall.interfaces.<name>`) stay closed:
+  finix's firewall has no per-interface ports.
+- A service finix has a module for, enabled both there and here, makes the evaluation fail
+  on conflicting finit stanzas. A warning points out services finix has natively, when its
+  module is imported.
 - Units NixOS already has with nothing configured are not translated, even if this
   configuration changes them.
 - `ExecStartPost` on a service, socket units and `LoadCredential` are not supported.
 - `restartIfChanged = false` is not translated.
 - Timers translate only for the intervals `providers.scheduler` has (`daily`, `hourly`, ...).
-- A unit name shared with a finix module conflicts. Enable a service in one place only.

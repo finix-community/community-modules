@@ -6,6 +6,7 @@
 # nothing configured is translated into finit stanzas. See README.md for what translates.
 {
   config,
+  options,
   lib,
   pkgs,
   ...
@@ -32,6 +33,48 @@ let
   nixosEval = evalNixos [ cfg.config ];
   nixos = nixosEval.config;
   baseline = (evalNixos [ ]).config;
+
+  # services the configuration enables that finix has a module of its own for
+  nativelyAvailable = lib.filter (
+    name:
+    let
+      enabled = c: (builtins.tryEval (c.services.${name}.enable or false == true)).value;
+    in
+    enabled nixos && !(enabled baseline)
+  ) (lib.attrNames (lib.intersectAttrs options.services nixosEval.options.services));
+
+  # ---- networking.firewall ----
+
+  portKinds = [
+    "allowedTCPPorts"
+    "allowedTCPPortRanges"
+    "allowedUDPPorts"
+    "allowedUDPPortRanges"
+  ];
+
+  addedPorts =
+    ports: base: lib.genAttrs portKinds (kind: lib.subtractLists (base.${kind} or [ ]) ports.${kind});
+
+  # finix's firewall has no per-interface ports, so these stay closed
+  interfacePorts = lib.filterAttrs (_: ports: lib.any (p: p != [ ]) (lib.attrValues ports)) (
+    lib.mapAttrs (
+      name: ports: addedPorts ports (baseline.networking.firewall.interfaces.${name} or { })
+    ) nixos.networking.firewall.interfaces
+  );
+
+  showPorts =
+    ports:
+    lib.concatStringsSep ", " (
+      lib.concatMap (
+        kind:
+        map (
+          p:
+          "${if lib.isAttrs p then "${toString p.from}-${toString p.to}" else toString p}/${
+            if lib.hasInfix "TCP" kind then "tcp" else "udp"
+          }"
+        ) ports.${kind}
+      ) portKinds
+    );
 
   # entries the configuration added
   added = attrs: base: lib.filterAttrs (name: _: !(base ? ${name})) attrs;
@@ -112,25 +155,48 @@ let
     name: service:
     get service "Group" (if get service "DynamicUser" false then userOf name service else null);
 
-  # A systemd time span in seconds, for the simple forms. `null` for none or anything else.
+  # A systemd time span such as `90`, `5min` or `1min 30s`, in whole seconds, rounded up.
+  # `null` for none, zero, `infinity` or anything unparseable.
   seconds =
     value:
     let
-      m = builtins.match " *([0-9]+) *(s|sec|m|min|h)? *" (toString value);
-      n = lib.toInt (lib.elemAt m 0);
-      unit = lib.elemAt m 1;
-      scale = {
-        s = 1;
-        sec = 1;
-        m = 60;
-        min = 60;
-        h = 3600;
+      microseconds = {
+        "" = 1000000;
+        us = 1;
+        usec = 1;
+        ms = 1000;
+        msec = 1000;
+        s = 1000000;
+        sec = 1000000;
+        second = 1000000;
+        seconds = 1000000;
+        m = 60000000;
+        min = 60000000;
+        minute = 60000000;
+        minutes = 60000000;
+        h = 3600000000;
+        hr = 3600000000;
+        hour = 3600000000;
+        hours = 3600000000;
+        d = 86400000000;
+        day = 86400000000;
+        days = 86400000000;
+        w = 604800000000;
+        week = 604800000000;
+        weeks = 604800000000;
       };
+      parts = builtins.split "([0-9]+) *([a-z]*)" (toString value);
+      terms = lib.filter lib.isList parts;
+      gapsAreBlank = lib.all (gap: builtins.match " *" gap != null) (lib.filter lib.isString parts);
+      known = lib.all (term: microseconds ? ${lib.elemAt term 1}) terms;
+      total = lib.foldl' (
+        sum: term: sum + lib.toIntBase10 (lib.elemAt term 0) * microseconds.${lib.elemAt term 1}
+      ) 0 terms;
     in
-    if value == null || m == null || n == 0 then
+    if value == null || terms == [ ] || !gapsAreBlank || !known || total == 0 then
       null
     else
-      n * scale.${if unit == null then "s" else unit};
+      (total + 999999) / 1000000;
 
   # The commands a unit runs, as one script: environment files, umask, working directory,
   # ExecStartPre, then ExecStart. A service execs its ExecStart so finit sees it.
@@ -220,25 +286,178 @@ let
       lib.filter (c: !(lib.hasPrefix "~" c)) (getWords service "AmbientCapabilities")
     );
 
-  # LimitNOFILE=, as `value` or `soft:hard`
-  rlimitOf =
-    service:
+  # A byte count with systemd's base-1024 suffixes, e.g. `64M`. `null` if unparseable.
+  bytes =
+    value:
     let
-      value = get service "LimitNOFILE" null;
-      limit = v: if v == "infinity" then "unlimited" else lib.toInt v;
-      parts = lib.splitString ":" (toString value);
+      m = builtins.match " *([0-9]+) *([KMGTPE]?) *" value;
+      scale = {
+        "" = 1;
+        K = 1024;
+        M = 1048576;
+        G = 1073741824;
+        T = 1099511627776;
+        P = 1125899906842624;
+        E = 1152921504606846976;
+      };
     in
-    if value == null then
+    if m == null then null else lib.toIntBase10 (lib.elemAt m 0) * scale.${lib.elemAt m 1};
+
+  # how finit spells each Limit*= it can express, and how systemd writes its value
+  rlimitKinds =
+    let
+      count = v: if builtins.match " *[0-9]+ *" v == null then null else lib.toIntBase10 v;
+    in
+    {
+      LimitNOFILE = {
+        name = "nofile";
+        parse = count;
+      };
+      LimitNPROC = {
+        name = "nproc";
+        parse = count;
+      };
+      LimitLOCKS = {
+        name = "locks";
+        parse = count;
+      };
+      LimitSIGPENDING = {
+        name = "sigpending";
+        parse = count;
+      };
+      LimitRTPRIO = {
+        name = "rtprio";
+        parse = count;
+      };
+      LimitCPU = {
+        name = "cpu";
+        parse = seconds;
+      };
+    }
+    //
+      lib.genAttrs
+        [
+          "LimitAS"
+          "LimitCORE"
+          "LimitDATA"
+          "LimitFSIZE"
+          "LimitMEMLOCK"
+          "LimitMSGQUEUE"
+          "LimitRSS"
+          "LimitSTACK"
+        ]
+        (key: {
+          name = lib.toLower (lib.removePrefix "Limit" key);
+          parse = bytes;
+        });
+
+  # A Limit*= value as finit takes it, `value` or `soft:hard`. `null` if unparseable.
+  rlimitValueOf =
+    key: value:
+    let
+      limit = v: if v == "infinity" then "unlimited" else rlimitKinds.${key}.parse v;
+      parts = map limit (lib.splitString ":" (toString value));
+    in
+    if lib.elem null parts || lib.length parts > 2 then
       null
     else if lib.length parts == 2 then
       {
-        nofile = {
-          soft = limit (lib.head parts);
-          hard = limit (lib.last parts);
-        };
+        soft = lib.head parts;
+        hard = lib.last parts;
       }
     else
-      { nofile = limit (toString value); };
+      lib.head parts;
+
+  # the Limit*= settings finit can express, as finit's rlimit
+  rlimitOf =
+    service:
+    let
+      limits = lib.filterAttrs (key: value: rlimitKinds ? ${key} && value != null) (
+        lib.mapAttrs rlimitValueOf (
+          lib.filterAttrs (key: _: lib.hasPrefix "Limit" key) service.serviceConfig
+        )
+      );
+    in
+    if limits == { } then
+      null
+    else
+      lib.mapAttrs' (key: lib.nameValuePair rlimitKinds.${key}.name) limits;
+
+  # KillSignal= by name; finit does not take signal numbers
+  stopSignalOf =
+    service:
+    let
+      signal = toString (get service "KillSignal" "");
+    in
+    if builtins.match "[A-Z][A-Z0-9+-]*" signal == null then null else signal;
+
+  # The cgroup file each resource setting writes, and how systemd writes its value. finit
+  # gives every service its own cgroup under `system/`, which has these controllers.
+  cgroupKinds =
+    let
+      count = v: if builtins.match " *[0-9]+ *" v == null then null else lib.toIntBase10 v;
+      limit = parse: v: if v == "infinity" then "max" else parse v;
+      memory = file: {
+        inherit file;
+        parse = limit bytes;
+      };
+      # The quota per 100 ms, cpu.max's default period. finit writes its cgroup settings into
+      # one config line, which a value with a space breaks, so the period is not written.
+      quota =
+        v:
+        let
+          m = builtins.match " *([0-9]+)% *" v;
+        in
+        if m == null then null else lib.toIntBase10 (lib.head m) * 1000;
+    in
+    {
+      MemoryMax = memory "memory.max";
+      MemoryHigh = memory "memory.high";
+      MemoryLow = memory "memory.low";
+      MemoryMin = memory "memory.min";
+      MemorySwapMax = memory "memory.swap.max";
+      TasksMax = {
+        file = "pids.max";
+        parse = limit count;
+      };
+      CPUWeight = {
+        file = "cpu.weight";
+        parse = count;
+      };
+      CPUQuota = {
+        file = "cpu.max";
+        parse = quota;
+      };
+      IOWeight = {
+        file = "io.weight";
+        parse = count;
+      };
+    };
+
+  # the resource settings finit can express, as cgroup files of the service's own cgroup
+  cgroupSettingsOf =
+    service:
+    lib.filterAttrs (_: v: v != null) (
+      lib.mapAttrs' (
+        key: value: lib.nameValuePair cgroupKinds.${key}.file (cgroupKinds.${key}.parse (toString value))
+      ) (lib.intersectAttrs cgroupKinds service.serviceConfig)
+    );
+
+  cgroupOf =
+    service:
+    let
+      settings = cgroupSettingsOf service;
+    in
+    if settings == { } then null else { system = settings; };
+
+  # Restart=: finit restarts a crashed service up to 10 times unless told otherwise
+  restartMaxOf =
+    service:
+    {
+      no = 0;
+      always = -1;
+    }
+    .${get service "Restart" ""} or null;
 
   # each setting's base directory and the variable systemd announces its paths in
   directoryKinds = {
@@ -478,6 +697,7 @@ let
       conditions = conditionsOf name service;
       capabilities = lib.mkIf (capabilities != [ ]) capabilities;
       rlimit = rlimitOf service;
+      cgroup = cgroupOf service;
       log = { };
       command = toString (scriptOf name service kind);
       reload-triggers = map toString (service.restartTriggers ++ service.reloadTriggers);
@@ -487,12 +707,12 @@ let
       // {
         exec-reload = reload;
         # without ExecReload, finit's SIGHUP would end most daemons
-        reload-signal = lib.mkIf (reload == null) "none";
+        nohup = reload == null;
         exec-stop = linesScriptOf name service "ExecStop";
         stop-timeout = if stopTimeout == null then null else lib.min 300 stopTimeout;
-        stop-signal = lib.mkIf (service.serviceConfig ? KillSignal) (
-          toString service.serviceConfig.KillSignal
-        );
+        stop-signal = lib.mkIf (stopSignalOf service != null) (stopSignalOf service);
+        restart-max = restartMaxOf service;
+        restart-sec = seconds (get service "RestartSec" null);
       }
     );
 
@@ -535,7 +755,6 @@ let
     "EnvironmentFile"
     "WorkingDirectory"
     "UMask"
-    "LimitNOFILE"
     "PIDFile"
     "TimeoutSec"
     "TimeoutStartSec"
@@ -548,9 +767,27 @@ let
     "${k}Mode"
   ]) (lib.attrNames directoryKinds);
 
-  # Sandboxing, resource control and restart policy: dropped without a warning, since the
-  # service runs without them and every NixOS module sets some.
-  ignoredPrefixes = [
+  # translated for long-running services only; a task runs once
+  serviceKeys = [
+    "Restart"
+    "RestartSec"
+    "KillSignal"
+  ];
+
+  # Without effect here: output goes to syslog, finit talks to the service itself, and
+  # there is no API filesystem setup to skip.
+  quietPrefixes = [
+    "Standard"
+    "Syslog"
+    "LogLevelMax"
+    "UtmpIdentifier"
+    "NotifyAccess"
+    "MountAPIVFS"
+    "RuntimeDirectoryPreserve"
+  ];
+
+  # systemd's sandboxing; finit has none of it
+  sandboxingPrefixes = [
     "Protect"
     "Private"
     "Restrict"
@@ -563,38 +800,73 @@ let
     "ReadWritePaths"
     "ReadOnlyPaths"
     "InaccessiblePaths"
+    "ExecPaths"
+    "NoExecPaths"
     "ProcSubset"
     "RemoveIPC"
     "KeyringMode"
+    "SecureBits"
     "IPAddress"
-    "Slice"
-    "CPU"
-    "Memory"
-    "IO"
-    "Tasks"
-    "Limit"
-    "Restart"
-    "StartLimit"
-    "Kill"
-    "SuccessExitStatus"
-    "Standard"
-    "SyslogIdentifier"
-    "Nice"
-    "OOMScoreAdjust"
-    "Delegate"
-    "NotifyAccess"
-    "Watchdog"
-    "UtmpIdentifier"
-    "RuntimeDirectoryPreserve"
-    "MountAPIVFS"
   ];
+
+  hasPrefixIn = prefixes: key: lib.any (p: lib.hasPrefix p key) prefixes;
+
+  # settings that are translated, but not with this value
+  untranslatedValuesOf =
+    service:
+    let
+      setting = key: "${key}=${toString service.serviceConfig.${key}}";
+      unparsed = key: service.serviceConfig ? ${key} && seconds (get service key null) == null;
+      stopTimeout = seconds (get service "TimeoutStopSec" (get service "TimeoutSec" null));
+      limits = lib.filter (
+        key: lib.hasPrefix "Limit" key && !((rlimitOf service) ? ${rlimitKinds.${key}.name or ""})
+      ) (lib.attrNames service.serviceConfig);
+      restart = get service "Restart" null;
+    in
+    map (key: "ignores ${setting key}, which finit's rlimit cannot express") limits
+    ++ map (key: "ignores ${setting key}: only absolute values translate to its cgroup") (
+      lib.filter (key: !((cgroupSettingsOf service) ? ${cgroupKinds.${key}.file})) (
+        lib.attrNames (lib.intersectAttrs cgroupKinds service.serviceConfig)
+      )
+    )
+    ++ lib.optionals (kindOf service == "service") (
+      lib.optional (unparsed "TimeoutStopSec") "uses finit's default stop timeout, not ${setting "TimeoutStopSec"}"
+      ++ lib.optional (
+        stopTimeout != null && stopTimeout > 300
+      ) "is killed 300 s after a stop, finit's maximum, not ${toString stopTimeout} s"
+      ++ lib.optional (unparsed "RestartSec") "ignores ${setting "RestartSec"}"
+      ++ lib.optional (
+        service.serviceConfig ? KillSignal && stopSignalOf service == null
+      ) "ignores ${setting "KillSignal"}: finit takes signal names only"
+      ++ lib.optional (
+        restart != null
+        && !(lib.elem restart [
+          "no"
+          "always"
+          "on-failure"
+          "on-abnormal"
+          "on-abort"
+          "on-watchdog"
+        ])
+      ) "ignores ${setting "Restart"}: finit restarts a service only when it fails"
+      ++ lib.optional (
+        typeOf service == "dbus"
+      ) "is Type=dbus: finit starts what waits on it without waiting for its D-Bus name"
+    );
 
   unsupportedOf =
     name: service:
     let
-      keys = lib.filter (
-        k: !(lib.elem k handledKeys) && !(lib.any (p: lib.hasPrefix p k) ignoredPrefixes)
-      ) (lib.attrNames service.serviceConfig);
+      handled =
+        key:
+        lib.elem key handledKeys
+        || hasPrefixIn quietPrefixes key
+        || hasPrefixIn sandboxingPrefixes key
+        || lib.hasPrefix "Limit" key
+        || cgroupKinds ? ${key}
+        || (kindOf service == "service" && lib.elem key serviceKeys);
+      keys = lib.filter (k: !(handled k)) (lib.attrNames service.serviceConfig);
+      sandboxing = lib.filter (hasPrefixIn sandboxingPrefixes) (lib.attrNames service.serviceConfig);
       privileged = lib.filter (l: lib.hasInfix "+" (flagsOf l) || lib.hasInfix "!" (flagsOf l)) (
         getList service "ExecStartPre" ++ getList service "ExecStart" ++ getList service "ExecStartPost"
       );
@@ -612,7 +884,11 @@ let
         )
       );
     in
-    lib.optional (keys != [ ]) "ignores ${lib.concatStringsSep ", " keys}"
+    lib.optional (
+      sandboxing != [ ]
+    ) "runs without systemd's sandboxing: ${lib.concatStringsSep ", " sandboxing}"
+    ++ untranslatedValuesOf service
+    ++ lib.optional (keys != [ ]) "ignores ${lib.concatStringsSep ", " keys}"
     ++ lib.optional (
       unknownSpecifiers != [ ]
     ) "leaves systemd specifiers unexpanded: ${lib.concatStringsSep ", " unknownSpecifiers}"
@@ -640,6 +916,14 @@ let
     ++ lib.optional (added nixos.systemd.sockets baseline.systemd.sockets != { }) ''
       nixosGraft: socket units are not translated: ${lib.concatStringsSep ", " (lib.attrNames (added nixos.systemd.sockets baseline.systemd.sockets))}
     ''
+    ++ lib.mapAttrsToList (
+      name: ports:
+      "nixosGraft: ports for interface ${name} stay closed (${showPorts ports}): finix's firewall opens ports on every interface or none"
+    ) interfacePorts
+    ++ map (
+      name:
+      "nixosGraft: services.${name} is enabled here, but finix has a services.${name} module of its own. Enabled in both places, their finit stanzas conflict; enable it in one place only."
+    ) nativelyAvailable
     ++ map (w: "nixosGraft: ${w}") (lib.subtractLists baseline.warnings nixos.warnings);
 
   failedAssertions = c: map (a: a.message) (lib.filter (a: !a.assertion) c.assertions);
@@ -796,6 +1080,8 @@ in
       environment.systemPackages = lib.subtractLists baseline.environment.systemPackages nixos.environment.systemPackages;
 
       services.dbus.packages = lib.subtractLists baseline.services.dbus.packages nixos.services.dbus.packages;
+
+      providers.firewall = addedPorts nixos.networking.firewall baseline.networking.firewall;
     })
   ];
 }
