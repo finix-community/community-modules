@@ -741,9 +741,7 @@ in
       cfg.protontricks.package.override { inherit extraCompatPaths; }
     );
 
-    services.udev.packages = lib.mkIf cfg.hardware.enable [
-      pkgs.steam-devices-udev-rules
-    ];
+    providers.devices.udev.packages = lib.mkIf cfg.hardware.enable [ pkgs.steam-devices-udev-rules ];
     boot.kernelModules = lib.mkIf cfg.hardware.enable [ "uinput" ];
 
     providers.firewall = lib.mkMerge [
