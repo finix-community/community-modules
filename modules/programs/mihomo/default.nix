@@ -104,7 +104,7 @@ in
     };
 
     extraOpts = lib.mkOption {
-      default = [];
+      default = [ ];
       type = lib.types.listOf lib.types.str;
       description = "Extra command line options to use.";
     };
