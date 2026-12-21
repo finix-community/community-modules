@@ -109,7 +109,7 @@ in
       description = "Extra command line options to use.";
     };
 
-    priviledgedNetwork = lib.mkEnableOption ''
+    privilegedNetwork = lib.mkEnableOption ''
       Necessary capabilities for Mihomo's service for TUN mode, etc. to function properly.
 
       Keep in mind that you still need to enable TUN mode manually in Mihomo's configuration.
@@ -124,7 +124,7 @@ in
       }
     ];
 
-    boot.kernelModules = lib.mkIf cfg.priviledgedNetwork [ "tun" ];
+    boot.kernelModules = lib.mkIf cfg.privilegedNetwork [ "tun" ];
 
     environment.systemPackages = [ cfg.package ];
 
@@ -149,7 +149,7 @@ in
       runlevel = "2345";
       user = "mihomo";
       group = "mihomo";
-      capabilities = lib.mkIf cfg.priviledgedNetwork [
+      capabilities = lib.mkIf cfg.privilegedNetwork [
         "^cap_net_admin"
         "^cap_net_bind_service"
       ];
