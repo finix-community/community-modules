@@ -21,13 +21,7 @@ let
       gamescope --steam ${toString cfg.gamescopeSession.args} -- steam ${toString cfg.gamescopeSession.steamArgs}
     '';
 
-  udevApi =
-    if config.services.gardendevd.enable then
-      pkgs.libudev-garden
-    else if config.services.mdevd.enable || config.services.keventd.enable then
-      pkgs.libudev-zero
-    else
-      null;
+  udev = config.providers.devices.libudev.package;
 
   gamescopeSessionFile =
     (pkgs.writeTextDir "share/wayland-sessions/steam.desktop" ''
@@ -717,8 +711,8 @@ in
           {
             ${wlrootsAttr} = o.${wlrootsAttr}.override {
               libinput = pkgs.libinput.override (
-                lib.optionalAttrs (udevApi != null) {
-                  udev = udevApi;
+                lib.optionalAttrs (udev != null) {
+                  inherit udev;
                   wacomSupport = false;
                 }
               );
