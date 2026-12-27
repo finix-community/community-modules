@@ -212,7 +212,7 @@ in
       type = lib.types.str;
       default = "${cfg.efiMountPoint}/EFI/finix";
       description = ''
-        Where to save the kerenl stubs and initrd
+        Where to save the kernel stubs and initrd
       '';
     };
     bootEntry = lib.mkOption {
