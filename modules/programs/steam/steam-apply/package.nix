@@ -3,7 +3,7 @@
 python3.pkgs.buildPythonApplication {
   pname = "steam-apply";
   version = "0.1.0";
-  format = "other";
+  pyproject = false;
 
   dependencies = [ python3.pkgs.vdf ];
 
